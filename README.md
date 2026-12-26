@@ -57,15 +57,14 @@ flowchart TD
 
 ### 화면 미리보기
 
-| 질문 입력 | 분석 진행 |
-| --- | --- |
-| <img src="docs/images/Screenshot_1.png" width="300" alt="여행비 비교 질문을 입력하는 SpendGuard 시작 화면"> | <img src="docs/images/Screenshot_2.png" width="300" alt="답변을 정리하는 동안 진행 상태와 중단 버튼을 보여주는 화면"> |
-| 상황별 질문 템플릿에서 여행비 비교를 시작합니다. | 분석 중 경과 시간과 중단 동작을 확인할 수 있습니다. |
+왼쪽에서 지출 유형을 선택하고 오른쪽에서 질문을 시작합니다. 직접 입력한 질문은 양식 교체를 선택할 때까지 유지됩니다. Enter로 보내고 Shift+Enter로 줄을 바꿉니다. 양식의 빈칸은 Tab과 Shift+Tab으로 이동합니다.
 
-| 첫 결과와 추천 질문 | 후속 답변 |
+| 밝은 화면 | 다크 모드 |
 | --- | --- |
-| <img src="docs/images/Screenshot_3.png" width="300" alt="여행 예산 비교 결과와 추가 질문 추천 화면"> | <img src="docs/images/Screenshot_4.png" width="300" alt="기존 여행 결과에 이어 예비비를 반영한 후속 답변 화면"> |
-| 근거와 계산을 표로 보고, 추천 질문을 입력에 활용합니다. | 이전 결과를 참고해 새 조건을 반영한 답변을 확인합니다. |
+| ![지출 유형과 질문 목록](docs/results/overhaul/after-desktop-home.png) | ![다크 모드의 지출 유형과 질문 목록](docs/results/overhaul/dark-desktop-home.png) |
+| <img src="docs/results/overhaul/after-mobile-result.png" width="260" alt="모바일 구독료 비교 결과와 추천 질문"> | <img src="docs/results/overhaul/dark-mobile-follow.png" width="260" alt="모바일 다크 모드의 후속 질문과 답변"> |
+
+첫 방문에는 기기 색상 설정을 따릅니다. 상단의 달 또는 해 버튼을 누르면 선택한 모드가 이 브라우저에 저장됩니다. [검증 보고서와 전후 화면](docs/results/overhaul.md)에서 예제 응답으로 촬영한 입력·진행·결과·기록을 확인할 수 있습니다.
 
 브라우저 localStorage 기반 최근 소비 판단 기록 저장 및 다시 보기를 지원합니다.
 
@@ -436,6 +435,9 @@ Jev에 유리하도록 Search나 계산 결과를 다르게 주지 않습니다.
 - 과거 기록 조회와 Codex session resume 분리
 - 진행 단계·경과 시간·Search/MCP 호출 수 표시
 - 분석 중단 시 서버 Codex 작업 취소
+- 같은 대화의 동시 질문과 중복 요청 ID에 HTTP 409 반환
+- 프로세스당 진행 중이거나 대기 중인 분석 최대 8건, 직접 호출하는 stdio MCP API 최대 4건 동시 실행. 초과 요청은 HTTP 503과 `Retry-After: 5` 반환
+- 프로세스당 최근 사용한 대화 최대 64개 보관. 서버 재시작이나 대화 만료 후에는 첫 질문과 최근 문맥을 합쳐 최대 6턴으로 새 대화 시작
 - 320px / 390px 모바일 가로 넘침 검증
 - pytest / E2E 검증
 
@@ -466,7 +468,7 @@ Python 3.13과 `uv`를 사용합니다.
 
 ```powershell
 uv sync --all-groups
-uv run uvicorn spendguard.main:app --reload
+uv run python -m uvicorn spendguard.main:app --reload
 ```
 
 브라우저:
@@ -478,6 +480,20 @@ http://127.0.0.1:8000
 현재 사용자 요청 경로에는 `OPENAI_API_KEY`, `OPENAI_MODEL`이 필요하지 않습니다.
 
 Jev를 사용하는 경우 TypeSafe 설정이 별도로 필요합니다.
+
+### 로컬 검증
+
+브라우저 E2E는 설치된 Chrome을 별도 프로필로 실행합니다. 로컬 CLI 대역을 사용하며 계산 검증은 실제 stdio MCP를 호출합니다. Playwright는 검증 명령에서만 사용합니다.
+
+```powershell
+uv lock --check
+uv build
+uv run python -m pytest -q
+uv run --with playwright python tests/e2e/workspace.py tmp/workspace.json
+uv run --with playwright python tests/e2e/scenarios.py tmp/scenarios.json
+```
+
+`tests/e2e/live.py`는 별도 승인을 받아 기존 인증으로 외부 서비스에 합성 질문과 후속 질문을 전송하는 선택 검사입니다. 실행하면 계정 사용량이 발생할 수 있습니다.
 
 ---
 

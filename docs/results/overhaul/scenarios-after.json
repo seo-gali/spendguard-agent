@@ -1,0 +1,34 @@
+{
+  "frequency_saved": true,
+  "malformed_mcp": true,
+  "blocked_input": {
+    "seconds": 5.333,
+    "ok": true
+  },
+  "mcp_load": {
+    "concurrency": 20,
+    "seconds": 2.912,
+    "status": {
+      "200": 4,
+      "503": 16
+    },
+    "ok": true
+  },
+  "mcp_recovery": true,
+  "price-comparison": true,
+  "subscription-audit": true,
+  "mobile-plan": true,
+  "insurance-overlap": true,
+  "card-benefits": true,
+  "impulse-purchase": true,
+  "grocery-budget": true,
+  "travel-budget": true,
+  "car-ownership": true,
+  "installment": true,
+  "refinance": true,
+  "quote-audit": true,
+  "price-negotiation": true,
+  "annual-leaks": true,
+  "purchase-review": true,
+  "count": true
+}

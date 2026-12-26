@@ -1,0 +1,56 @@
+{
+  "mcp/calculate_installment": true,
+  "mcp/calculate_refinance": true,
+  "mcp/calculate_usage_cost": true,
+  "mcp/calculate_repeated_cost": true,
+  "mcp/sum_costs": true,
+  "mcp/annualize_expense": true,
+  "mcp/calculate_tco": true,
+  "mcp/compare_costs": true,
+  "validation": true,
+  "decimal_range": false,
+  "bad_output": false,
+  "timeout": true,
+  "conversation_id_conflict": false,
+  "request_id_conflict": false,
+  "direct_load": {
+    "concurrency": 100,
+    "seconds": 16.915,
+    "status": {
+      "200": 1000
+    },
+    "ok": true
+  },
+  "decision_load": {
+    "concurrency": 48,
+    "seconds": 6.901,
+    "status": {
+      "200": 48
+    },
+    "ok": false
+  },
+  "recovery": true,
+  "templates": true,
+  "template_tab": false,
+  "draft": true,
+  "replace": true,
+  "cancel": true,
+  "limit": true,
+  "offline": true,
+  "answer": true,
+  "source": false,
+  "result_320": false,
+  "result_390": false,
+  "result_1440": true,
+  "resume": true,
+  "summary": true,
+  "history_resume": true,
+  "remove": true,
+  "long_resume": false,
+  "limit_30": true,
+  "clear": true,
+  "page_errors": {
+    "ok": true,
+    "errors": []
+  }
+}

@@ -1,0 +1,58 @@
+﻿[
+    {
+        "status":  200,
+        "latency_ms":  34043,
+        "resumed":  false,
+        "codex_runs":  1,
+        "search_calls":  2,
+        "verified_calculations":  1,
+        "tools":  [
+                      [
+                          "sum_costs",
+                          "completed"
+                      ],
+                      [
+                          "update_decision_state",
+                          "completed"
+                      ]
+                  ],
+        "jev_calls":  1,
+        "jev_new_judgments":  [
+                                  "replacement_needed",
+                                  "cashflow_harmed",
+                                  "waiting_low_loss",
+                                  "replacement_need_score",
+                                  "purchase_burden_score",
+                                  "upgrade_value_score",
+                                  "purchase_choice",
+                                  "key_factor"
+                              ],
+        "jev_reused_judgments":  [
+
+                                 ]
+    },
+    {
+        "status":  200,
+        "latency_ms":  6912,
+        "resumed":  true,
+        "codex_runs":  1,
+        "search_calls":  0,
+        "verified_calculations":  0,
+        "tools":  [
+
+                  ],
+        "jev_calls":  1,
+        "jev_new_judgments":  [
+                                  "cashflow_harmed",
+                                  "purchase_burden_score",
+                                  "purchase_choice",
+                                  "key_factor"
+                              ],
+        "jev_reused_judgments":  [
+                                     "replacement_needed",
+                                     "waiting_low_loss",
+                                     "replacement_need_score",
+                                     "upgrade_value_score"
+                                 ]
+    }
+]
