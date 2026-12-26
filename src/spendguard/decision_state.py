@@ -15,8 +15,6 @@ from typing import Any
 from pydantic import BaseModel, Field
 from typesafe_sdk import Choice, Noul, Score, TypeSafeClient
 
-from spendguard.jev_judgments import JevError, _load_key
-
 
 STATE_FIELDS = (
     "user_facts", "assumptions", "current_facts", "alternatives",
@@ -120,6 +118,8 @@ def _allowed_value(key: str, value: Any) -> Any:
     if expected is None:
         return None
     if isinstance(expected, set):
+        if key == "usage_frequency":
+            return value if isinstance(value, str) and value in expected else None
         if not isinstance(value, list):
             return None
         return sorted({item for item in value if isinstance(item, str) and item in expected})
@@ -176,11 +176,33 @@ def _question(name: str) -> Any:
     })
 
 
+class JevError(RuntimeError):
+    """A narrow judgment could not be obtained."""
+
+
+def _load_key() -> None:
+    if os.getenv("TYPESAFE_API_KEY"):
+        return
+    env_file = Path(__file__).resolve().parents[2] / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
+            if line.startswith("TYPESAFE_API_KEY="):
+                value = line.partition("=")[2].strip().strip('"').strip("'")
+                if value:
+                    os.environ["TYPESAFE_API_KEY"] = value
+                break
+    if not os.getenv("TYPESAFE_API_KEY"):
+        raise JevError("TYPESAFE_API_KEY is required for Jev evaluation mode.")
+
+
 def _judge(inputs: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """One Jev request containing independent minimal inputs per judgment."""
 
     _load_key()
-    client = TypeSafeClient(model="jev-latest")
+    try:
+        client = TypeSafeClient(model="jev-latest")
+    except Exception as error:
+        raise JevError("Jev client unavailable.") from error
     try:
         response = client.system_one(
             state={"inputs": inputs}, questions={name: _question(name) for name in inputs},
@@ -295,6 +317,31 @@ def persist_decision_result(path: Path, delta: DecisionDelta, evaluated: dict[st
     state["composition"] = _compose(state["jev_results"], state["judgment_facts"])
     state["last_update"] = evaluated.get("update", {})
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return state
+
+def prepare_followup(path: Path, question: str) -> tuple[DecisionDelta | None, dict | None]:
+    """Evaluate a changed purchase fact or reuse the saved judgments."""
+
+    facts = extract_money_facts(question)
+    if not facts or not path.exists():
+        return None, None
+    state = json.loads(path.read_text(encoding="utf-8"))
+    changed = {key: value for key, value in facts.items() if state["judgment_facts"].get(key) != value}
+    if changed:
+        delta = DecisionDelta(judgment_facts=changed)
+        return delta, update_state(path, delta)
+    results = state["jev_results"]
+    return None, {
+        "composition": state["composition"],
+        "jev_results": results,
+        "update": {
+            "changed_keys": [], "jev_calls": 0, "new_judgments": [],
+            "reused_judgments": [key for key, item in results.items() if item.get("evaluated")],
+            "jev_latency_ms": 0, "transmitted_fields": {},
+        },
+    }

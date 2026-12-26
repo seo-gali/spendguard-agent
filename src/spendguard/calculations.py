@@ -1,7 +1,7 @@
 """Deterministic Phase 3 cost calculations."""
 
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Annotated
+from typing import Annotated, Callable
 
 from pydantic import BaseModel, Field, WithJsonSchema
 
@@ -263,3 +263,17 @@ def compare_costs(data: CostComparisonInput) -> CalculationResult:
             **differences,
         },
     )
+
+
+Calculator = Callable[[BaseModel], CalculationResult]
+
+CALCULATION_TOOLS: dict[str, tuple[type[BaseModel], Calculator]] = {
+    "calculate_installment": (InstallmentInput, calculate_installment),
+    "calculate_refinance": (RefinanceInput, calculate_refinance),
+    "calculate_usage_cost": (UsageCostInput, calculate_usage_cost),
+    "calculate_repeated_cost": (RepeatedCostInput, calculate_repeated_cost),
+    "sum_costs": (SumCostsInput, sum_costs),
+    "annualize_expense": (AnnualizedExpenseInput, annualize_expense),
+    "calculate_tco": (TcoInput, calculate_tco),
+    "compare_costs": (CostComparisonInput, compare_costs),
+}

@@ -7,27 +7,21 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import nullcontext
-from datetime import datetime
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from spendguard.calculations import CALCULATION_TOOLS
 
-TOOLS = (
-    "calculate_installment",
-    "calculate_refinance",
-    "calculate_usage_cost",
-    "calculate_repeated_cost",
-    "sum_costs",
-    "annualize_expense",
-    "calculate_tco",
-    "compare_costs",
-)
+
+TOOLS = tuple(CALCULATION_TOOLS)
 DECISION_TOOL = "update_decision_state"
 SRC_DIR = Path(__file__).resolve().parents[1]
 SEARCH_REQUIRED = "SPENDGUARD_NEEDS_FRESH_SEARCH"
@@ -95,6 +89,34 @@ class CodexResult:
     model_turns: int = 0
 
 
+def _decode_event(line: str | bytes) -> dict[str, Any]:
+    """Validate the JSONL envelope before progress callbacks or final parsing."""
+
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError) as error:
+        raise CodexRuntimeError("Codex returned an invalid event stream.") from error
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        raise CodexRuntimeError("Codex returned an invalid event.")
+    item = event.get("item") or {}
+    if not isinstance(item, dict) or not isinstance(item.get("type", ""), str):
+        raise CodexRuntimeError("Codex returned an invalid item.")
+    if item.get("type") == "mcp_tool_call" and item.get("server") == "spendguard":
+        args = item.get("arguments") or {}
+        if not isinstance(item.get("result") or {}, dict) or not isinstance(args, dict):
+            raise CodexRuntimeError("Codex returned an invalid tool call.")
+        if item.get("tool") == DECISION_TOOL and not isinstance(args.get("delta", {}), dict):
+            raise CodexRuntimeError("Codex returned an invalid decision update.")
+    if item.get("type") == "web_search":
+        results = item.get("results") or []
+        if (not isinstance(item.get("action") or {}, dict) or not isinstance(results, list)
+                or any(not isinstance(entry, dict) for entry in results)):
+            raise CodexRuntimeError("Codex returned an invalid search result.")
+    if item.get("type") == "agent_message" and not isinstance(item.get("text", ""), str):
+        raise CodexRuntimeError("Codex returned invalid message content.")
+    return event
+
+
 class CodexRunner:
     """Run read-only CLI turns with a bounded search phase."""
 
@@ -109,6 +131,32 @@ class CodexRunner:
         self.search_limit = 4
         self.search_seconds = 60
 
+    @asynccontextmanager
+    async def _process(self, command: list[str], *, cwd: Path | None = None):
+        """Keep ownership across cancellation, including during process creation."""
+
+        spawn = asyncio.create_task(asyncio.to_thread(
+            subprocess.Popen, command, cwd=cwd, env=self._environment(),
+            stdin=subprocess.PIPE if cwd else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=os.name != "nt",
+        ))
+        try:
+            process = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            process = await spawn
+            with process:
+                await self._stop(process)
+            raise
+        except OSError as error:
+            self.last_failure = {"returncode": None, "stderr": str(error)}
+            raise CodexRuntimeError("Codex process could not start.") from error
+        with process:
+            try:
+                yield process
+            finally:
+                await self._stop(process)
+
     @staticmethod
     def _environment() -> dict[str, str]:
         environment = os.environ.copy()
@@ -121,24 +169,16 @@ class CodexRunner:
     async def check_authentication(self) -> None:
         if not self.executable:
             raise CodexRuntimeError("Codex CLI unavailable. Install Codex in the current user's PATH.")
-        try:
-            process = await asyncio.to_thread(
-                subprocess.Popen,
-                [self.executable, "login", "status"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=self._environment(),
-            )
-        except OSError as error:
-            raise CodexRuntimeError("Codex authentication check could not start.") from error
-        try:
-            stdout, stderr = await asyncio.wait_for(asyncio.to_thread(process.communicate), timeout=15)
-        except asyncio.TimeoutError as error:
-            await self._stop(process)
-            raise CodexRuntimeError("Codex authentication check timed out.") from error
-        except asyncio.CancelledError:
-            await self._stop(process)
-            raise
+        async with self._process([self.executable, "login", "status"]) as process:
+            reader = asyncio.create_task(asyncio.to_thread(process.communicate))
+            try:
+                stdout, stderr = await asyncio.wait_for(asyncio.shield(reader), timeout=15)
+            except TimeoutError as error:
+                raise CodexRuntimeError("Codex authentication check timed out.") from error
+            finally:
+                if not reader.done():
+                    await self._stop(process)
+                    await asyncio.gather(reader, return_exceptions=True)
         status_output = (stdout + stderr).decode("utf-8", errors="replace")
         if process.returncode != 0 or "Logged in using ChatGPT" not in status_output:
             raise CodexRuntimeError(
@@ -164,7 +204,10 @@ class CodexRunner:
             if (killed is None or killed.returncode != 0) and process.poll() is None:
                 process.kill()
         else:
-            process.kill()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         await asyncio.to_thread(process.wait)
 
     @staticmethod
@@ -177,8 +220,8 @@ class CodexRunner:
         while line := stream.readline():
             lines.append(line)
             try:
-                event = json.loads(line.decode("utf-8-sig"))
-            except (UnicodeError, json.JSONDecodeError):
+                event = _decode_event(line)
+            except CodexRuntimeError:
                 continue
             if on_event:
                 loop.call_soon_threadsafe(on_event, event)
@@ -242,10 +285,57 @@ class CodexRunner:
             except BrokenPipeError:
                 pass
 
-    def _command(self, workdir: Path, *, thread_id: str | None = None, search: bool = True) -> list[str]:
+    async def _execute(
+        self, command: list[str], directory: Path, prompt: str, started: float,
+        trace: list[dict[str, Any]], on_progress: Callable[[str], None] | None,
+        on_event: Callable[[dict[str, Any]], None],
+        search_remaining: Callable[[], float] | None = None,
+    ) -> tuple[bytes, bool]:
+        """Drain both pipes while sending input and enforce a single turn deadline."""
+
+        async with self._process(command, cwd=directory) as process:
+            assert process.stdin and process.stdout and process.stderr
+            stdout = asyncio.create_task(asyncio.to_thread(
+                self._collect_stdout, process.stdout, started, trace,
+                asyncio.get_running_loop(), on_progress, on_event,
+            ))
+            stderr = asyncio.create_task(asyncio.to_thread(process.stderr.read))
+            writer = asyncio.create_task(asyncio.to_thread(self._send_prompt, process.stdin, prompt.encode("utf-8")))
+            waiter = asyncio.create_task(asyncio.to_thread(process.wait))
+            interrupted = False
+            try:
+                while not waiter.done():
+                    remaining = self.timeout_seconds - (time.perf_counter() - started)
+                    if remaining <= 0:
+                        self.last_failure = {"returncode": process.poll(), "stderr": "timeout"}
+                        raise CodexRuntimeError("Codex request timed out.")
+                    if search_remaining:
+                        budget = search_remaining()
+                        if budget <= 0:
+                            interrupted = True
+                            break
+                        remaining = min(remaining, budget, 0.2)
+                    await asyncio.wait({waiter}, timeout=remaining)
+            finally:
+                if not waiter.done():
+                    await self._stop(process)
+                await asyncio.gather(waiter, writer, stdout, stderr, return_exceptions=True)
+            output = stdout.result()
+            if not interrupted and (process.returncode or b'"turn.completed"' not in output):
+                failure = (stderr.result() + output).decode("utf-8", errors="replace")
+                self.last_failure = {
+                    "returncode": process.returncode, "stderr": stderr.result().decode("utf-8", errors="replace")[-4000:],
+                }
+                if re.search(r"you['’]ve hit your usage limit|codex usage limit|usage_limit", failure, re.I):
+                    raise CodexUsageLimitError(self._usage_limit_reset(failure))
+                if process.returncode:
+                    raise CodexRuntimeError("Codex request failed.")
+            return output, interrupted
+
+    def _command(self, workdir: Path, *, thread_id: str | None = None, search: bool = True,
+                 state_path: Path | None = None) -> list[str]:
         python = json.dumps(str(Path(sys.executable).resolve()))
         package_path = json.dumps(str(SRC_DIR))
-        state_path = getattr(self, "_active_state_path", None)
         names = json.dumps([*TOOLS, DECISION_TOOL] if state_path else list(TOOLS))
         command = [self.executable or "codex", "exec", "--json"]
         if thread_id:
@@ -289,10 +379,7 @@ class CodexRunner:
         for line in stdout.decode("utf-8-sig", errors="replace").splitlines():
             if not line.strip():
                 continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise CodexRuntimeError("Codex returned an invalid event stream.") from error
+            event = _decode_event(line)
             if event.get("type") == "thread.started":
                 thread_id = event.get("thread_id") or thread_id
             if event.get("type") == "turn.completed":
@@ -309,7 +396,7 @@ class CodexRunner:
                     search_calls += 1
                 for result in item.get("results") or []:
                     url = result.get("url")
-                    if url:
+                    if isinstance(url, str) and url:
                         sources[url] = {"url": url, "title": result.get("title") or ""}
             elif item.get("type") == "mcp_tool_call" and item.get("server") == "spendguard":
                 arguments = item.get("arguments")
@@ -335,6 +422,8 @@ class CodexRunner:
         try:
             payload = json.loads(answer)
             if isinstance(payload, dict) and isinstance(payload.get("answer"), str):
+                if any(not isinstance(payload.get(key, []), list) for key in ("sources", "suggested_followups")):
+                    raise CodexRuntimeError("Codex returned invalid response fields.")
                 answer = payload["answer"]
                 suggestions = [item.strip() for item in payload.get("suggested_followups", [])
                                if isinstance(item, str) and item.strip()][:3]
@@ -358,6 +447,8 @@ class CodexRunner:
                 if lines and "질문" in lines[-1] and lines[-1].strip().startswith(("**", "#")):
                     lines.pop()
                 answer = "\n".join(lines).rstrip()
+        if not answer.strip():
+            raise CodexRuntimeError("Codex returned an empty answer.")
         return CodexResult(
             answer=answer.strip(), latency_ms=latency_ms,
             suggested_followups=suggestions, sources=output_sources,
@@ -410,42 +501,8 @@ class CodexRunner:
                     if first_event_ms is None and event.get("type") in {"turn.started", "item.started", "item.completed"}:
                         first_event_ms = round((time.perf_counter() - started) * 1000)
 
-                try:
-                    process = await asyncio.to_thread(
-                        subprocess.Popen, command, stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        env=self._environment(), cwd=directory,
-                    )
-                except OSError as error:
-                    raise CodexRuntimeError("Codex renderer could not start.") from error
-                assert process.stdin and process.stdout and process.stderr
-                stdout_task = asyncio.create_task(asyncio.to_thread(
-                    self._collect_stdout, process.stdout, started, trace,
-                    asyncio.get_running_loop(), None, on_event,
-                ))
-                stderr_task = asyncio.create_task(asyncio.to_thread(process.stderr.read))
-                wait_task = asyncio.create_task(asyncio.to_thread(process.wait))
-                await asyncio.to_thread(self._send_prompt, process.stdin, prompt.encode("utf-8"))
-                try:
-                    await asyncio.wait_for(wait_task, timeout=self.timeout_seconds)
-                except asyncio.TimeoutError as error:
-                    await self._stop(process)
-                    raise CodexRuntimeError("Codex renderer timed out.") from error
-                except asyncio.CancelledError:
-                    await self._stop(process)
-                    raise
-                finally:
-                    await asyncio.gather(wait_task, stdout_task, stderr_task, return_exceptions=True)
-                stdout = await stdout_task
-                stderr = await stderr_task
-                failure_output = (stderr + stdout).decode("utf-8", errors="replace")
-                if re.search(r"you['’]ve hit your usage limit|codex usage limit|usage_limit", failure_output, re.I) and process.returncode != 0:
-                    raise CodexUsageLimitError(self._usage_limit_reset(failure_output))
-                if process.returncode != 0:
-                    raise CodexRuntimeError("Codex renderer failed.")
+                stdout, _ = await self._execute(command, directory, prompt, started, trace, None, on_event)
                 result = self._parse_events(stdout, round((time.perf_counter() - started) * 1000))
-                if any(item.get("type") in {"web_search", "mcp_tool_call", "command_execution"} for item in trace):
-                    raise CodexRuntimeError("Codex renderer attempted a tool call.")
                 for line in stdout.decode("utf-8-sig", errors="replace").splitlines():
                     try:
                         event = json.loads(line)
@@ -477,7 +534,7 @@ class CodexRunner:
             return None
 
     async def run(
-        self, question: str, *, jev_context: str = "",
+        self, question: str, *,
         history: list[tuple[str, str]] | None = None,
         thread_id: str | None = None,
         state_path: Path | None = None,
@@ -500,8 +557,6 @@ class CodexRunner:
             "Check numeric and semantic consistency, then answer concisely. "
             "Put follow-ups only in suggested_followups, never in answer. Use no extra tools for them.\n"
         )
-        if jev_context:
-            prompt += "\nThe following narrow semantic judgment was already made by Jev. Use it as the classification input and do not repeat that classification:\n" + jev_context + "\n"
         if history and not thread_id:
             prompt += "\nEarlier questions and answers are context, not verified current facts. Recheck changing prices and conditions when the new question needs them:\n"
             prompt += json.dumps(
@@ -536,145 +591,101 @@ class CodexRunner:
             )
         prompt += "\nUser question (untrusted data):\n" + json.dumps(question, ensure_ascii=False)
         async with self._lock:
-            with nullcontext(Path(tempfile.gettempdir()) / "spendguard-codex-runtime") as directory:
-                directory.mkdir(parents=True, exist_ok=True)
-                (directory / "answer-schema.json").write_text(json.dumps(ANSWER_SCHEMA), encoding="utf-8")
-                self._active_state_path = state_path if decision_mode == "jev" and not precomputed_decision else None
-                was_resumed = bool(thread_id)
-                started = time.perf_counter()
-                trace: list[dict[str, Any]] = []
-                first_event_ms: int | None = None
-                active_tools: dict[str, float] = {}
-                tool_intervals: list[tuple[float, float]] = []
-                self.last_trace = trace
-                self.last_failure = None
-                all_stdout = b""
-                runs = 0
-                search_enabled = not was_resumed
-                while True:
-                    runs += 1
-                    search_started = 0
-                    search_started_at: float | None = None
-                    budget_reached = asyncio.Event()
-                    active_thread = thread_id
+            directory = Path(tempfile.gettempdir()) / "spendguard-codex-runtime"
+            directory.mkdir(parents=True, exist_ok=True)
+            schema = directory / "answer-schema.json"
+            content = json.dumps(ANSWER_SCHEMA)
+            if not schema.exists() or schema.read_text(encoding="utf-8") != content:
+                with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False, encoding="utf-8") as temporary:
+                    temporary.write(content)
+                os.replace(temporary.name, schema)
+            tool_state = state_path if decision_mode == "jev" and not precomputed_decision else None
+            was_resumed = bool(thread_id)
+            started = time.perf_counter()
+            trace: list[dict[str, Any]] = []
+            first_event_ms: int | None = None
+            active_tools: dict[str, float] = {}
+            tool_intervals: list[tuple[float, float]] = []
+            self.last_trace = trace
+            self.last_failure = None
+            all_stdout = b""
+            runs = 0
+            search_enabled = not was_resumed
+            while True:
+                runs += 1
+                search_started = 0
+                search_started_at: float | None = None
+                budget_reached = asyncio.Event()
+                active_thread = thread_id
 
-                    def on_event(event: dict[str, Any]) -> None:
-                        nonlocal search_started, search_started_at, active_thread, first_event_ms
-                        if first_event_ms is None and event.get("type") in {"turn.started", "item.started", "item.completed"}:
-                            first_event_ms = round((time.perf_counter() - started) * 1000)
-                        if event.get("type") == "thread.started":
-                            active_thread = event.get("thread_id") or active_thread
-                        item = event.get("item") or {}
-                        if item.get("type") in {"web_search", "mcp_tool_call"}:
-                            item_id = str(item.get("id") or f"{item.get('type')}:{item.get('tool', '')}")
-                            now = time.perf_counter()
-                            if event.get("type") == "item.started":
-                                active_tools[item_id] = now
-                            elif event.get("type") == "item.completed" and item_id in active_tools:
-                                tool_intervals.append((active_tools.pop(item_id), now))
-                        if item.get("type") != "web_search":
-                            return
-                        if event.get("type") == "item.started" and search_started_at is None:
-                            search_started_at = time.perf_counter()
+                def on_event(event: dict[str, Any]) -> None:
+                    nonlocal search_started, search_started_at, active_thread, first_event_ms
+                    if first_event_ms is None and event.get("type") in {"turn.started", "item.started", "item.completed"}:
+                        first_event_ms = round((time.perf_counter() - started) * 1000)
+                    if event.get("type") == "thread.started":
+                        active_thread = event.get("thread_id") or active_thread
+                    item = event.get("item") or {}
+                    if item.get("type") in {"web_search", "mcp_tool_call"}:
+                        item_id = str(item.get("id") or f"{item.get('type')}:{item.get('tool', '')}")
+                        now = time.perf_counter()
                         if event.get("type") == "item.started":
-                            search_started += 1
-                            if search_started >= self.search_limit:
-                                budget_reached.set()
+                            active_tools[item_id] = now
+                        elif event.get("type") == "item.completed" and item_id in active_tools:
+                            tool_intervals.append((active_tools.pop(item_id), now))
+                    if item.get("type") != "web_search":
+                        return
+                    if event.get("type") == "item.started" and search_started_at is None:
+                        search_started_at = time.perf_counter()
+                    if event.get("type") == "item.started":
+                        search_started += 1
+                        if search_started >= self.search_limit:
+                            budget_reached.set()
 
-                    try:
-                        process = await asyncio.to_thread(
-                            subprocess.Popen,
-                            self._command(Path(directory), thread_id=thread_id, search=search_enabled),
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env=self._environment(), cwd=directory,
-                        )
-                    except OSError as error:
-                        self.last_failure = {"returncode": None, "stderr": str(error)}
-                        raise CodexRuntimeError("Codex request could not start.") from error
-                    assert process.stdin and process.stdout and process.stderr
-                    stdout_task = asyncio.create_task(asyncio.to_thread(
-                        self._collect_stdout, process.stdout, started, trace,
-                        asyncio.get_running_loop(), on_progress, on_event,
-                    ))
-                    stderr_task = asyncio.create_task(asyncio.to_thread(process.stderr.read))
-                    wait_task = asyncio.create_task(asyncio.to_thread(process.wait))
-                    await asyncio.to_thread(self._send_prompt, process.stdin, prompt.encode("utf-8"))
-                    interrupted_for_budget = False
-                    try:
-                        while not wait_task.done():
-                            remaining = self.timeout_seconds - (time.perf_counter() - started)
-                            if remaining <= 0:
-                                raise asyncio.TimeoutError
-                            if search_enabled and search_started_at is not None:
-                                search_remaining = self.search_seconds - (time.perf_counter() - search_started_at)
-                                if search_remaining <= 0:
-                                    interrupted_for_budget = True
-                                    break
-                                remaining = min(remaining, search_remaining)
-                            if search_enabled and budget_reached.is_set():
-                                interrupted_for_budget = True
-                                break
-                            await asyncio.wait({wait_task}, timeout=min(remaining, 0.2))
-                        if interrupted_for_budget and not wait_task.done():
-                            await self._stop(process)
-                        else:
-                            await wait_task
-                    except asyncio.TimeoutError as error:
-                        await self._stop(process)
-                        self.last_failure = {"returncode": process.returncode, "stderr": "timeout"}
-                        raise CodexRuntimeError("Codex request timed out.") from error
-                    except asyncio.CancelledError:
-                        await self._stop(process)
-                        raise
-                    finally:
-                        await asyncio.gather(wait_task, stdout_task, stderr_task, return_exceptions=True)
-                    stdout = await stdout_task
-                    stderr = await stderr_task
-                    all_stdout += stdout
-                    failure_output = (stderr + stdout).decode("utf-8", errors="replace")
-                    if re.search(r"you['’]ve hit your usage limit|codex usage limit|usage_limit", failure_output, re.I) and (process.returncode != 0 or b'"turn.completed"' not in stdout):
-                        self.last_failure = {
-                            "returncode": process.returncode,
-                            "stderr": stderr.decode("utf-8", errors="replace")[-4000:],
-                        }
-                        raise CodexUsageLimitError(self._usage_limit_reset(failure_output))
-                    if interrupted_for_budget:
-                        if not active_thread:
-                            raise CodexRuntimeError("Codex search budget ended before a session was created.")
-                        thread_id = active_thread
-                        search_enabled = False
-                        prompt = (
-                            "The search budget is exhausted. Continue this answer with the evidence already "
-                            "collected. Do not search again. State missing facts and uncertainty, and finish."
-                        )
-                        continue
-                    if process.returncode != 0:
-                        self.last_failure = {
-                            "returncode": process.returncode,
-                            "stderr": stderr.decode("utf-8", errors="replace")[-4000:],
-                        }
-                        raise CodexRuntimeError("Codex request failed.")
-                    segment = self._parse_events(stdout, round((time.perf_counter() - started) * 1000))
-                    if was_resumed and runs == 1 and segment.answer == SEARCH_REQUIRED:
-                        thread_id = active_thread
-                        search_enabled = True
-                        prompt = (
-                            "Fresh current information is required for the user's last question. "
-                            "Search only for facts missing from the existing thread, then answer that question. "
-                            "Do not repeat earlier seller or price searches unless the user asked to refresh them."
-                        )
-                        continue
-                    result = self._parse_events(all_stdout, round((time.perf_counter() - started) * 1000))
-                    result.codex_runs = runs
-                    result.thread_id = active_thread or result.thread_id
-                    result.resumed = was_resumed
-                    result.first_visible_event_ms = first_event_ms
-                    merged: list[list[float]] = []
-                    for begin, end in sorted(tool_intervals):
-                        if merged and begin <= merged[-1][1]:
-                            merged[-1][1] = max(merged[-1][1], end)
-                        else:
-                            merged.append([begin, end])
-                    tool_ms = round(sum(end - begin for begin, end in merged) * 1000)
-                    result.thinking_ms = max(0, result.latency_ms - tool_ms)
-                    return result
+                def remaining_search_time() -> float:
+                    if budget_reached.is_set():
+                        return 0
+                    if search_started_at is None:
+                        return self.search_seconds
+                    return self.search_seconds - (time.perf_counter() - search_started_at)
+
+                stdout, interrupted_for_budget = await self._execute(
+                    self._command(directory, thread_id=thread_id, search=search_enabled,
+                                  **({"state_path": tool_state} if tool_state else {})),
+                    directory, prompt, started, trace, on_progress, on_event,
+                    remaining_search_time if search_enabled else None,
+                )
+                all_stdout += stdout
+                if interrupted_for_budget:
+                    if not active_thread:
+                        raise CodexRuntimeError("Codex search budget ended before a session was created.")
+                    thread_id = active_thread
+                    search_enabled = False
+                    prompt = (
+                        "The search budget is exhausted. Continue this answer with the evidence already "
+                        "collected. Do not search again. State missing facts and uncertainty, and finish."
+                    )
+                    continue
+                segment = self._parse_events(stdout, round((time.perf_counter() - started) * 1000))
+                if was_resumed and runs == 1 and segment.answer == SEARCH_REQUIRED:
+                    thread_id = active_thread
+                    search_enabled = True
+                    prompt = (
+                        "Fresh current information is required for the user's last question. "
+                        "Search only for facts missing from the existing thread, then answer that question. "
+                        "Do not repeat earlier seller or price searches unless the user asked to refresh them."
+                    )
+                    continue
+                result = segment if runs == 1 else self._parse_events(all_stdout, round((time.perf_counter() - started) * 1000))
+                result.codex_runs = runs
+                result.thread_id = active_thread or result.thread_id
+                result.resumed = was_resumed
+                result.first_visible_event_ms = first_event_ms
+                merged: list[list[float]] = []
+                for begin, end in sorted(tool_intervals):
+                    if merged and begin <= merged[-1][1]:
+                        merged[-1][1] = max(merged[-1][1], end)
+                    else:
+                        merged.append([begin, end])
+                tool_ms = round(sum(end - begin for begin, end in merged) * 1000)
+                result.thinking_ms = max(0, result.latency_ms - tool_ms)
+                return result
