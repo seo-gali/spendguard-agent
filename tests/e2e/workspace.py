@@ -25,7 +25,7 @@ class LocalRunner(CodexRunner):
         self.executable = sys.executable
         self.timeout_seconds = 5
 
-    def _command(self, workdir, *, thread_id=None, search=True):
+    def _command(self, workdir, *, thread_id=None, search=True, state_path=None):
         return [sys.executable, str(Path(__file__).resolve().with_name("cli_fixture.py")), thread_id or ""]
 
 
@@ -107,6 +107,17 @@ async def api(base, report):
                                    "status": dict(stats), "ok": set(stats) == {200, 503} and
                                    all("retry-after" in r.headers for r in results if r.status_code == 503)}
         report["recovery"] = (await post(DECIDE, question="구독료")).status_code == 200
+        start = time.perf_counter()
+        results = [await post(DECIDE, mode="jev", question="기록 유지") for _ in range(70)]
+        oldest, newest = [results[i].json()["metadata"]["conversation_id"] for i in (0, -1)]
+        expired = await post(DECIDE, question="이어서", conversation_id=oldest)
+        current = await post(DECIDE, question="이어서", conversation_id=newest)
+        state_files = list(main.app.state.decision_state_dir.glob("*.json"))
+        report["session_retention"] = {
+            "created": len(results), "seconds": round(time.perf_counter() - start, 3),
+            "files": len(state_files), "expired": expired.status_code, "latest": current.status_code,
+            "ok": expired.status_code == 404 and current.status_code == 200 and len(state_files) == 64,
+        }
 
 
 def browser(base, report):
@@ -135,8 +146,22 @@ def browser(base, report):
             if loc("dialog[open]").count():
                 loc("dialog[open] button[value=confirm]").click()
                 loc("dialog[open]").wait_for(state="hidden")
+                loc("#history-empty").wait_for()
 
+        page.emulate_media(color_scheme="dark")
         page.goto(base)
+        report["system_dark"] = loc("#theme").get_attribute("aria-pressed") == "true"
+        loc("#theme").click()
+        page.reload()
+        report["theme_saved"] = loc("html").get_attribute("data-theme") == "light"
+        loc("#theme").click()
+        page.reload()
+        report["dark_saved"] = loc("#theme").get_attribute("aria-pressed") == "true"
+        loc('[role="tab"]').first.press("ArrowDown")
+        report["keyboard_tabs"] = loc('[role="tab"]').nth(1).get_attribute("aria-selected") == "true"
+        for width in (320, 390, 1440):
+            page.set_viewport_size(dict(width=width, height=850))
+            report[f"home_{width}"] = page.evaluate("()=>document.documentElement.scrollWidth<=innerWidth")
         seen = set()
         for group in loc("[data-scenario-group]").all_text_contents():
             loc(f'[data-scenario-group="{group}"]').click()
@@ -157,14 +182,18 @@ def browser(base, report):
         reset()
         submit("대기")
         loc("#cancel-request").wait_for()
-        page.wait_for_timeout(650)
+        page.evaluate("document.querySelector('#decision-form').requestSubmit()")
+        page.wait_for_function("()=>document.querySelector('#processing-message').textContent.includes('검토')")
+        report["single_submission"] = len(requests) == 1
         progress = page.request.get(base + DECIDE + "/progress/" + requests[-1]["request_id"])
         loc("#cancel-request").click()
         loc("#error").wait_for()
         report["cancel"] = progress.ok and "중단" in loc("#error").inner_text() and not records()
+        cancelled_url = base + DECIDE + "/progress/" + requests[-1]["request_id"]
         submit("한도")
         page.get_by_text("사용 한도", exact=False).first.wait_for()
         report["limit"] = not records()
+        report["server_cancel"] = page.request.get(cancelled_url).json()["stage"] == "cancelled"
         page.context.set_offline(True)
         submit("연결 오류")
         loc("#processing-blocker").wait_for(state="hidden")
@@ -174,6 +203,11 @@ def browser(base, report):
         loc("#decision-cards table").wait_for()
         report["answer"] = "144,000원" in loc("#decision-cards strong").first.inner_text()
         report["source"] = loc('#decision-result a[href="https://example.org/cost"]:visible').count() > 0
+        loc("#open-history").click()
+        loc("[data-history-id]").first.wait_for()
+        report["table_preview"] = "---" not in loc("#history-list").inner_text()
+        loc("#close-history").click()
+        loc("#follow-up-question").wait_for()
         for width in (320, 390, 1440):
             page.set_viewport_size(dict(width=width, height=850))
             report[f"result_{width}"] = page.evaluate(
@@ -201,6 +235,10 @@ def browser(base, report):
         report["history_resume"] = len(requests) == count + 1 and requests[-1]["conversation_id"] is None and len(requests[-1]["history"]) == 2
         loc("#open-history").click()
         loc("[data-delete-history-id]").first.click()
+        loc("#confirm-delete").press("Escape")
+        loc("#confirm-delete").wait_for(state="hidden")
+        report["cancel_delete"] = len(records()) == 1
+        loc("[data-delete-history-id]").first.click()
         confirm()
         report["remove"] = not records()
         reset()
@@ -209,6 +247,19 @@ def browser(base, report):
         submit("후속", True)
         loc("#processing-blocker").wait_for(state="hidden")
         report["long_resume"] = not loc("#error").is_visible()
+        def expire(route):
+            body = route.request.post_data_json
+            body["conversation_id"] = str(uuid4())
+            route.continue_(post_data=json.dumps(body))
+
+        page.route("**/api/decisions", expire, times=1)
+        count = len(requests)
+        submit("새 조건으로 이어서", True)
+        loc("#processing-blocker").wait_for(state="hidden")
+        report["expired_recovery"] = (
+            len(requests) == count + 2 and requests[-1]["conversation_id"] is None
+            and len(requests[-1]["history"]) == 2 and not loc("#error").is_visible()
+        )
         page.evaluate("k=>{const r=JSON.parse(localStorage.getItem(k))[0];localStorage.setItem(k,JSON.stringify(Array.from({length:30},(_,i)=>({...r,id:String(i)}))))}", KEY)
         reset()
         submit("구독료")
@@ -218,6 +269,15 @@ def browser(base, report):
         loc("#clear-history").click()
         confirm()
         report["clear"] = not records()
+        loc("#close-history").click()
+        submit("삭제 후 대화", True)
+        loc("#processing-blocker").wait_for(state="hidden")
+        report["no_resurrection"] = not records() and not loc("#error").is_visible()
+        reset()
+        page.evaluate("k=>localStorage.setItem(k,'{invalid')", KEY)
+        submit("저장소 오류")
+        loc("#decision-cards table").wait_for()
+        report["storage"] = loc("#error").is_visible() and page.evaluate("k=>localStorage.getItem(k)", KEY) == "{invalid"
         report["page_errors"] = {"ok": not errors, "errors": errors}
         chrome.close()
 
