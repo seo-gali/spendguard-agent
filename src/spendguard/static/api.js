@@ -9,7 +9,10 @@ const stages = {
 export async function requestDecision(question, turns, conversationId, signal, onStage) {
   const id = crypto.randomUUID();
   const history = (turns.length <= 6 ? turns : [turns[0], ...turns.slice(-5)])
-    .map(turn => ({ question: turn.question.slice(0, 4000), answer: turn.answer.slice(0, 12000) }));
+    .map(turn => ({
+      question: Array.from(turn.question).slice(0, 4000).join(""),
+      answer: Array.from(turn.answer).slice(0, 12000).join(""),
+    }));
   let polling = false;
   const timer = setInterval(async () => {
     if (polling || signal.aborted) return;
@@ -39,7 +42,17 @@ export async function requestDecision(question, turns, conversationId, signal, o
     let response = await send(conversationId);
     if (conversationId && response.status === 404) response = await send(null);
     if (!response.ok) {
-      if (response.status === 429) throw new Error("현재 사용 한도에 도달했습니다. 한도가 초기화된 뒤 다시 시도해 주세요.");
+      const detail = (await response.json().catch(() => null))?.detail;
+      if (response.status === 504 || detail?.code === "analysis_timeout") {
+        throw new Error("분석 시간이 초과됐습니다. 다시 시도해 주세요.");
+      }
+      if (response.status === 429) {
+        const reset = typeof detail?.reset_at === "string" && Date.parse(detail.reset_at);
+        const when = reset ? new Intl.DateTimeFormat("ko-KR", {
+          dateStyle: "medium", timeStyle: "short",
+        }).format(reset) + " 이후에" : "한도가 초기화된 뒤";
+        throw new Error("현재 사용 한도에 도달했습니다. " + when + " 다시 시도해 주세요.");
+      }
       if (response.status === 409) throw new Error("이 대화에서 다른 질문을 분석하고 있습니다. 잠시 후 다시 시도해 주세요.");
       if (response.status === 503) throw new Error("분석 요청이 많습니다. 잠시 후 다시 시도해 주세요.");
       throw new Error("분석을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.");

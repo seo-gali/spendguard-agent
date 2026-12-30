@@ -63,6 +63,10 @@ class CodexRuntimeError(RuntimeError):
     """Codex execution failed without exposing internal logs."""
 
 
+class CodexTimeoutError(CodexRuntimeError):
+    """Analysis deadline exceeded."""
+
+
 class CodexUsageLimitError(CodexRuntimeError):
     """Codex account allowance exhausted."""
 
@@ -308,7 +312,7 @@ class CodexRunner:
                     remaining = self.timeout_seconds - (time.perf_counter() - started)
                     if remaining <= 0:
                         self.last_failure = {"returncode": process.poll(), "stderr": "timeout"}
-                        raise CodexRuntimeError("Codex request timed out.")
+                        raise CodexTimeoutError("Codex request timed out.")
                     if search_remaining:
                         budget = search_remaining()
                         if budget <= 0:

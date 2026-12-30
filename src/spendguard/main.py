@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from spendguard.calculations import CALCULATION_TOOLS, CalculationResult
-from spendguard.codex_runtime import CodexRunner, CodexRuntimeError, CodexUsageLimitError
+from spendguard.codex_runtime import CodexRunner, CodexRuntimeError, CodexTimeoutError, CodexUsageLimitError
 from spendguard.decision_state import DecisionDelta, JevError, persist_decision_result, prepare_followup
 from spendguard.lifecycle import PROGRESS_TTL, Progress, Session, remember, reserve
 from spendguard.mcp_client import call_calculation_tool
@@ -258,6 +258,8 @@ async def decide(payload: DecisionRequest, request: Request) -> DecisionResponse
         if error.reset_at:
             detail["reset_at"] = error.reset_at
         raise HTTPException(status_code=429, detail=detail) from error
+    except CodexTimeoutError as error:
+        raise HTTPException(502, detail={"code": "analysis_timeout", "message": "분석 시간이 초과됐습니다."}) from error
     except CodexRuntimeError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
     finally:
