@@ -59,6 +59,10 @@ flowchart TD
 
 왼쪽에서 지출 유형을 선택하고 오른쪽에서 질문을 시작합니다. 직접 입력한 질문은 양식 교체를 선택할 때까지 유지됩니다. Enter로 보내고 Shift+Enter로 줄을 바꿉니다. 양식의 빈칸은 Tab과 Shift+Tab으로 이동합니다.
 
+양식의 대괄호는 내용을 채우거나 지운 뒤 보낼 수 있습니다. 목록을 붙여 넣는 양식은 내용을 추가해야 전송됩니다. 입력이 4,000자를 넘으면 원문을 유지하고 줄여야 할 글자 수를 표시합니다. 작성 중인 질문을 새 질문이나 추천 질문으로 바꾸기 전에는 확인을 받습니다.
+
+긴 질문은 결과 화면에서 세 줄로 접고 **질문 전체 보기**로 펼칠 수 있습니다. 좁은 화면의 다열 비교표는 항목별로 열 이름과 값을 나란히 표시합니다.
+
 | 밝은 화면 | 다크 모드 |
 | --- | --- |
 | ![지출 유형과 질문 목록](docs/results/overhaul/after-desktop-home.png) | ![다크 모드의 지출 유형과 질문 목록](docs/results/overhaul/dark-desktop-home.png) |
@@ -298,7 +302,10 @@ Jev가 맡지 않는 역할:
 - 성공한 응답만 저장
 - 실패·timeout·사용 한도 오류·취소된 분석은 저장하지 않음
 - 같은 활성 대화의 후속 질문은 새 기록을 추가하지 않고 기존 기록 갱신
-- 첫 질문·최종 답변·출처·추천 질문·최근 후속 질문 저장
+- 첫 문답과 마지막 후속 문답, 각각의 출처와 최신 추천 질문 저장
+- 중간 문답이 생략된 기록에는 생략 안내 표시
+- **이 기록 이어 쓰기**에서 추가 질문을 보내면 새 서버 대화로 시작하고 같은 브라우저 기록 갱신
+- 현재 대화의 기록을 삭제하면 그 대화의 이후 답변도 저장하지 않으며 화면에 안내
 - 기록 조회만으로 API 요청을 발생시키지 않음
 - 기록 조회만으로 과거 Codex session을 `exec resume`하지 않음
 - DB·로그인·persistent session store 사용 없음
@@ -320,6 +327,8 @@ http://127.0.0.1:8000/#history/<record-id>
 `localStorage` 기반이므로 기록은 해당 브라우저에만 존재합니다. 다른 브라우저나 기기에서는 같은 기록 URL을 열어도 해당 데이터가 복원되지 않습니다.
 
 저장된 기록을 다시 보는 기능과 서버가 유지 중인 활성 Codex 대화 세션은 별개의 기능입니다.
+
+기존 기록에 남아 있지 않은 출처와 중간 문답은 복원할 수 없습니다. 저장 형식을 읽지 못하면 기존 데이터를 덮어쓰지 않습니다.
 
 ---
 
@@ -491,7 +500,10 @@ uv build
 uv run python -m pytest -q
 uv run --with playwright python tests/e2e/workspace.py tmp/workspace.json
 uv run --with playwright python tests/e2e/scenarios.py tmp/scenarios.json
+uv run --with playwright python tests/e2e/first_user.py tmp/first-user.json
 ```
+
+첫 사용자 회귀 검사는 질문 작성부터 기록 관리까지 29가지 문제와 브라우저 오류를 확인합니다. [수정 및 로컬 검증 내역](docs/results/first-user-qa.md)에 실행 결과를 기록했습니다.
 
 `tests/e2e/live.py`는 별도 승인을 받아 기존 인증으로 외부 서비스에 합성 질문과 후속 질문을 전송하는 선택 검사입니다. 실행하면 계정 사용량이 발생할 수 있습니다.
 

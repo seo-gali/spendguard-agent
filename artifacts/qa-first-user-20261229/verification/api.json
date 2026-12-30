@@ -1,0 +1,42 @@
+{
+  "mcp/calculate_installment": true,
+  "mcp/calculate_refinance": true,
+  "mcp/calculate_usage_cost": true,
+  "mcp/calculate_repeated_cost": true,
+  "mcp/sum_costs": true,
+  "mcp/annualize_expense": true,
+  "mcp/calculate_tco": true,
+  "mcp/compare_costs": true,
+  "validation": true,
+  "decimal_range": true,
+  "bad_output": true,
+  "timeout": true,
+  "conversation_id_conflict": true,
+  "request_id_conflict": true,
+  "direct_load": {
+    "concurrency": 100,
+    "seconds": 10.937,
+    "status": {
+      "200": 1000
+    },
+    "ok": true
+  },
+  "decision_load": {
+    "concurrency": 48,
+    "seconds": 1.159,
+    "status": {
+      "200": 11,
+      "503": 37
+    },
+    "ok": true
+  },
+  "recovery": true,
+  "session_retention": {
+    "created": 70,
+    "seconds": 7.44,
+    "files": 64,
+    "expired": 404,
+    "latest": 200,
+    "ok": true
+  }
+}

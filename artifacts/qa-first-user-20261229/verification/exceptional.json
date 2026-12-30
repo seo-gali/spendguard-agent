@@ -1,0 +1,18 @@
+{
+  "frequency_saved": true,
+  "malformed_mcp": true,
+  "blocked_input": {
+    "seconds": 5.41,
+    "ok": true
+  },
+  "mcp_load": {
+    "concurrency": 20,
+    "seconds": 2.781,
+    "status": {
+      "200": 4,
+      "503": 16
+    },
+    "ok": true
+  },
+  "mcp_recovery": true
+}
