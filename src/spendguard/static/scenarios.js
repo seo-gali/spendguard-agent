@@ -53,6 +53,7 @@ const groups = [...new Set(scenarioDefinitions.map(item => item.group))];
 const tabs = document.createElement("div");
 const panel = document.createElement("div");
 let active = null;
+let replacingAll = false;
 
 export function fitHeight(input) {
   input.style.height = "auto";
@@ -75,28 +76,53 @@ function moveToField(back = false) {
   return true;
 }
 
+function showHints() {
+  guidance.hidden = !active;
+  guidance.textContent = active ? active.inputHints.join(" · ") : "";
+  if (active && !active.promptTemplate.includes("[")) guidance.append(" · 줄바꿈 Shift+Enter");
+}
+
+function cancelReplacement() {
+  if (guidance.querySelector("button")) showHints();
+}
+
 export function resetTemplate() {
   active = null;
   highlight();
-  guidance.hidden = true;
-  guidance.replaceChildren();
+  showHints();
+}
+
+export function hasQuestionDraft() {
+  const draft = question.value.trim();
+  return !!draft && draft !== active?.promptTemplate;
+}
+
+export function missingTemplateInput() {
+  if (!active) return "";
+  const slots = active.promptTemplate.match(/\[[^\]\n]+\]/g);
+  if (!slots) {
+    return hasQuestionDraft() ? "" : active.inputHints.join(" · ") + " 내용을 추가해 주세요.";
+  }
+  const missing = slots.find(slot => question.value.includes(slot));
+  if (!missing) return "";
+  const start = question.value.indexOf(missing);
+  question.setSelectionRange(start, start + missing.length);
+  return missing + " 부분을 채우거나 지워 주세요.";
 }
 
 function apply(scenario) {
   active = scenario;
   question.value = scenario.promptTemplate + (scenario.promptTemplate.includes("[") ? "" : "\n");
-  guidance.textContent = scenario.inputHints.join(" · ");
-  guidance.hidden = false;
+  question.dispatchEvent(new Event("input", { bubbles: true }));
+  showHints();
   highlight();
-  fitHeight(question);
   question.focus();
   question.setSelectionRange(0, 0);
   if (!moveToField()) question.setSelectionRange(question.value.length, question.value.length);
 }
 
 function select(scenario) {
-  const draft = question.value.trim();
-  if (!draft || draft === active?.promptTemplate) {
+  if (!hasQuestionDraft()) {
     apply(scenario);
     return;
   }
@@ -104,12 +130,21 @@ function select(scenario) {
   replace.type = "button";
   replace.textContent = scenario.label + " 양식으로 교체";
   replace.addEventListener("click", () => apply(scenario));
-  guidance.replaceChildren(replace);
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.textContent = "취소";
+  cancel.className = "quiet";
+  cancel.addEventListener("click", () => {
+    cancelReplacement();
+    question.focus();
+  });
+  guidance.replaceChildren(replace, cancel);
   guidance.hidden = false;
   replace.focus();
 }
 
 function showGroup(tab) {
+  cancelReplacement();
   for (const button of tabs.children) {
     button.setAttribute("aria-selected", String(button === tab));
     button.tabIndex = button === tab ? 0 : -1;
@@ -161,6 +196,17 @@ showGroup(tabs.firstElementChild);
 question.addEventListener("keydown", event => {
   if (event.key === "Tab" && active && moveToField(event.shiftKey)) event.preventDefault();
 });
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && guidance.querySelector("button") && !question.closest("[hidden]")) {
+    cancelReplacement();
+    question.focus();
+  }
+});
+question.addEventListener("beforeinput", () => {
+  replacingAll = question.selectionStart === 0 && question.selectionEnd === question.value.length;
+});
 question.addEventListener("input", () => {
-  if (!question.value.trim()) resetTemplate();
+  cancelReplacement();
+  if (replacingAll || !question.value.trim()) resetTemplate();
+  replacingAll = false;
 });

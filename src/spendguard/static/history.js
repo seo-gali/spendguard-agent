@@ -1,19 +1,31 @@
+import { answerPreview } from "./answer.js";
+
 const KEY = "spendguard:decision-history:v1";
 const LIMIT = 30;
+
+export class HistoryFormatError extends Error {}
 
 export function suggestions(values) {
   return Array.isArray(values) ? values.filter(value => typeof value === "string" && value.trim()).slice(0, 3) : [];
 }
 
 export function readRecords() {
-  const records = JSON.parse(localStorage.getItem(KEY) || "[]");
-  if (!Array.isArray(records)) throw new Error("Invalid decision history");
-  return records.filter(record => record && typeof record.id === "string"
-    && typeof record.firstQuestion === "string" && typeof record.answer === "string").slice(0, LIMIT);
+  const raw = localStorage.getItem(KEY);
+  let records;
+  try {
+    records = JSON.parse(raw ?? "[]");
+  } catch {
+    throw new HistoryFormatError();
+  }
+  if (!Array.isArray(records) || !records.every(record => record && typeof record.id === "string"
+    && typeof record.firstQuestion === "string" && typeof record.answer === "string")) {
+    throw new HistoryFormatError();
+  }
+  return records.slice(0, LIMIT);
 }
 
 function historyTitle(questionText) {
-  const line = questionText.split(/\r?\n/).map((item) => item.trim()).find(Boolean) || "소비 판단";
+  const line = questionText.split(/\r?\n/).map(item => item.trim()).filter(Boolean).slice(0, 2).join(" · ") || "소비 판단";
   const characters = Array.from(line);
   return characters.length > 52 ? `${characters.slice(0, 52).join("")}…` : line;
 }
@@ -37,7 +49,9 @@ export function saveRecord(id, turns, choices) {
     firstQuestion: first.question,
     answer: first.answer,
     suggestedFollowups: choices,
-    sources: (latest.sources?.length ? latest.sources : previous?.sources || []).slice(0, 12),
+    sources: (latest.sources || []).slice(0, 12),
+    firstSources: turns.length > 1 ? (first.sources || []).slice(0, 12) : undefined,
+    omitted: turns.length > 2 || !!previous?.omitted,
     latestFollowup: turns.length > 1 ? { question: latest.question, answer: latest.answer } : null,
     createdAt: previous?.createdAt || now,
     updatedAt: now,
@@ -53,6 +67,7 @@ export function recordTurns(record) {
   if (typeof latest?.question === "string" && typeof latest.answer === "string") {
     turns.push({ question: latest.question, answer: latest.answer });
   }
+  if (turns.length > 1 && Array.isArray(record.firstSources)) turns[0].sources = record.firstSources;
   if (Array.isArray(record.sources)) turns.at(-1).sources = record.sources;
   return turns;
 }
@@ -70,15 +85,14 @@ export function renderHistory(records) {
     const open = document.createElement("a");
     open.dataset.historyId = record.id;
     open.href = "#history/" + encodeURIComponent(record.id);
-    const title = record.title || historyTitle(record.firstQuestion);
+    const title = historyTitle(record.firstQuestion);
     const date = record.updatedAt || record.createdAt;
     const summary = typeof record.latestFollowup?.answer === "string" ? record.latestFollowup.answer : record.answer;
-    const preview = summary.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/^[ \t|:-]+$/gm, "").replace(/[#*|>]/g, " ").replace(/\s+/g, " ").trim();
+    const preview = answerPreview(summary);
     open.append(
       Object.assign(document.createElement("strong"), { textContent: title }),
       Object.assign(document.createElement("time"), { textContent: historyDate(date), dateTime: date }),
-      Object.assign(document.createElement("span"), { textContent: preview.slice(0, 130) }),
+      Object.assign(document.createElement("span"), { textContent: preview }),
     );
     const remove = document.createElement("button");
     remove.type = "button";
