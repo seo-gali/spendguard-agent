@@ -83,7 +83,7 @@ def _table_claims(answer: str) -> list[tuple[Amount, Decimal]]:
             header = None
             offset += len(line)
             continue
-        cells = line.split("|")
+        cells = re.split(r"(?<!\\)\|", line)
         if len(cells) < 4:
             offset += len(line)
             continue

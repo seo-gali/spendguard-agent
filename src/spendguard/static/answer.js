@@ -1,11 +1,11 @@
 function appendAnswerInline(parent, text) {
-  const markup = /\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const markup = /\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g;
   let position = 0;
   for (const match of text.matchAll(markup)) {
     parent.append(document.createTextNode(text.slice(position, match.index)));
     if (match[1]) {
       const strong = document.createElement("strong");
-      strong.textContent = match[1];
+      appendAnswerInline(strong, match[1]);
       parent.append(strong);
     } else {
       const link = document.createElement("a");
@@ -18,6 +18,20 @@ function appendAnswerInline(parent, text) {
     position = match.index + match[0].length;
   }
   parent.append(document.createTextNode(text.slice(position)));
+}
+
+function tableCells(row) {
+  return row.replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(cell => cell.trim().replaceAll("\\|", "|"));
+}
+
+export function answerPreview(text) {
+  const lines = text.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const sentence = lines.find(line => !line.startsWith("|") && !/^#{1,4}\s/.test(line));
+  const row = lines.find((line, i) => i >= 2 && line.startsWith("|") && !/^\|[\s:|-]+$/.test(line));
+  const preview = sentence || (row && tableCells(row).join(" · ")) || lines[0] || "";
+  const plain = document.createElement("span");
+  appendAnswerInline(plain, preview.replace(/^(?:#{1,4}|[-*>])\s+/, ""));
+  return Array.from(plain.textContent).slice(0, 130).join("");
 }
 
 function renderAnswer(text) {
@@ -47,12 +61,19 @@ function renderAnswer(text) {
         index += 1;
       }
       index -= 1;
+      const labels = tableCells(trimmed);
+      if (labels.length > 2) table.className = "wide-table";
       for (const [rowIndex, row] of rows.entries()) {
         const tr = document.createElement("tr");
-        for (const cell of row.replace(/^\||\|$/g, "").split("|")) {
+        for (const [column, cell] of tableCells(row).entries()) {
           const element = document.createElement(rowIndex === 0 ? "th" : "td");
-          if (!rowIndex) element.scope = "col";
-          appendAnswerInline(element, cell.trim());
+          appendAnswerInline(element, cell);
+          if (!rowIndex) {
+            element.scope = "col";
+            labels[column] = element.textContent;
+          } else {
+            element.dataset.label = labels[column] || "";
+          }
           tr.append(element);
         }
         table.append(tr);
@@ -71,7 +92,7 @@ function renderAnswer(text) {
       continue;
     }
     const bullet = trimmed.match(/^[-*]\s+(.+)$/);
-    const numbered = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    const numbered = trimmed.match(/^(\d+)[.)]\s+(.+)$/);
     if (bullet || numbered) {
       paragraph = null;
       const tag = bullet ? "ul" : "ol";
@@ -80,7 +101,8 @@ function renderAnswer(text) {
         body.append(list);
       }
       const item = document.createElement("li");
-      appendAnswerInline(item, (bullet || numbered)[1]);
+      if (numbered && !list.childElementCount) list.start = Number(numbered[1]);
+      appendAnswerInline(item, bullet ? bullet[1] : numbered[2]);
       list.append(item);
       continue;
     }
